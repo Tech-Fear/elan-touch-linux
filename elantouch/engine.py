@@ -1,4 +1,4 @@
-# Modified 2026-12-17 for the CachyOS preview, calibration guidance.
+# Modified 2026-12-17 for the Linux preview, calibration guidance.
 """Capture a touch and decide identity. Views are only ever added by enrollment."""
 import threading
 import time

@@ -1,4 +1,4 @@
-# Modified 2026-12-17 for the CachyOS preview, authorization and worker lifecycle.
+# Modified 2026-12-17 for the Linux preview, authorization and worker lifecycle.
 """
 A drop-in implementation of fprintd's D-Bus API (net.reactivated.Fprint) backed by the elan-touch
 engine, so pam_fprintd, fprintd-enroll/verify/list/delete and desktop settings work unchanged.

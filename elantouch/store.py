@@ -1,4 +1,4 @@
-# Modified 2026-12-17 for the CachyOS preview, encrypted storage.
+# Modified 2026-12-17 for the Linux preview, encrypted storage.
 """On-disk state: sensor calibration and per-user fingerprint templates (root-only)."""
 import os
 import time

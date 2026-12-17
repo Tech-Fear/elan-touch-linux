@@ -1,8 +1,8 @@
 # ELAN Touch for Linux
 
-**Experimental fingerprint service for the ELAN `04f3:0c4f` USB reader · Developed on CachyOS**
+**Experimental Linux fingerprint service for the ELAN `04f3:0c4f` USB reader**
 
-Some laptops with this 80 × 80 sensor let you enroll a finger, then return `verify-no-match` when you use the same finger. Others stop earlier with `Calibration failed!`. This repository contains two independent pieces of work for those two symptoms.
+Some laptops with this 80 × 80 sensor let you enroll a finger, then return `verify-no-match` when you use the same finger. Others stop earlier with `Calibration failed!`. This repository contains two independent pieces of work for those two symptoms. The service targets supported Linux systems that can provide its dependencies and service configuration. CachyOS was the local development environment.
 
 | What you see | What to look at | What changes |
 | --- | --- | --- |
