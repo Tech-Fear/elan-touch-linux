@@ -1,6 +1,30 @@
+# Modified 2026-12-17 to exclude local data from the CachyOS preview.
 __pycache__/
 *.pyc
 # never commit biometric data or per-device calibration
 *.npy
 *.npz
 dataset/
+
+# Local credentials, device records and scratch files
+.env*
+*.key
+*.cred
+*.pem
+*.p12
+elan-key*
+*.log
+*.dump
+*.raw
+*.pgm
+*.bin
+*.db
+*.pcap*
+*.tar*
+*.zip
+.venv/
+credentials/
+captures/
+sensor/
+users/
+private/

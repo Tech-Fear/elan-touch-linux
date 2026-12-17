@@ -1,137 +1,47 @@
-# elan-touch
+# ELAN Touch for CachyOS
 
-Touch-to-authenticate for the small **80×80 ELAN USB fingerprint sensors** (`04f3:0c4f`) on Linux.
+**Experimental source preview · USB 04f3:0c4f · 80 × 80 sensor**
 
-libfprint lists this sensor as supported, but in practice it enrolls and then never matches - see
-the long-running forum threads. `elan-touch` replaces the matching approach entirely and plugs in as
-a drop-in **fprintd-compatible D-Bus service**, so `sudo`, polkit prompts, display-manager login and
-desktop settings use it without modification.
+If enrollment succeeds but the same finger keeps returning `verify-no-match`, first check your USB ID. This project uses the touch matcher from [mmhanda/elan-touch](https://github.com/mmhanda/elan-touch) through an alternative implementation of the fprintd D-Bus service. It leaves the kernel and libfprint source unchanged.
 
-Rest your finger on the sensor, as on Windows. No swiping.
+**Keep password access available.** This fork has no automatic installer or PAM changes. It is intended for review by developers and distribution maintainers. Do not replace a working authentication service with this preview.
 
-| | stock libfprint `elan` driver | elan-touch |
-|---|---|---|
-| technique | slow swipe | touch |
-| genuine finger | score **0-3** (needs 24) | accepted on ~4 of 5 prompts (3 placements each) from a sparse 25-view template; better with fuller enrollment |
-| a different finger | score 0-3 - indistinguishable from the owner | highest score 4.64 against a threshold of 6.0 (33 recorded touches - a small sample, see below) |
-| calibration | aborts with `Calibration failed!` (8 of 10 attempts in one test) | waits the firmware out |
-| time per decision | - | ~300 ms |
+## Check your hardware
 
-Measured on one Acer Predator Triton 300 SE (PT314-51s), firmware `0x0161`, Ubuntu 22.04. Details,
-method and caveats are in [docs/FINDINGS.md](docs/FINDINGS.md).
-
-## Status and honest limits
-
-* **Tested on a single laptop.** The sensor ships in many Acer/ASUS models; reports are welcome.
-* **This is convenience-grade biometrics, not a security product.** The wrong-finger figure comes from
-  33 recorded touches of *one person's other fingers*. That shows the matcher separates fingers; it
-  cannot establish a false-accept rate (zero accepts in 33 tries only bounds it below ~9 % at 95 %
-  confidence). A sensor that sees 3.5 mm of skin is inherently weaker than a full-size reader. Your
-  password keeps working everywhere and remains the real credential.
-* **Never put this in `/etc/pam.d/common-auth`.** `pam on` writes only to `/etc/pam.d/sudo` and
-  `/etc/pam.d/polkit-1`. `common-auth` is included by the display manager and by `login`, and a
-  fingerprint service that stalls there freezes the login screen with no way in - it happened, see
-  [docs/FINDINGS.md](docs/FINDINGS.md) section 9. Scoped as shipped, the worst case is a slow
-  `sudo` that Ctrl-C recovers from, while the desktop and the login screen are untouched.
-* **Version 0.1.0 had a serious flaw - upgrade.** It added confident verification matches to the
-  template. One wrong-finger accept therefore enrolled that finger, and it was then accepted
-  routinely. Templates created or used with 0.1.0 should be deleted and re-enrolled. Since 0.2.0
-  only enrollment adds views, the threshold carries real margin, and repeated failures pause the
-  fingerprint. Details in [docs/FINDINGS.md](docs/FINDINGS.md), section 7.
-* Templates are small images of skin patches, stored root-only in `/var/lib/elan-touch/`.
-* The matcher is Python + NumPy + OpenCV. A C port (as a libfprint driver) is the long-term goal.
-
-## Install
+From the repository root, run as your regular user on Linux.
 
 ```sh
-git clone https://github.com/mmhanda/elan-touch && cd elan-touch
-./install.sh                       # Debian/Ubuntu; installs dependencies, takes over the fprintd name
-
-sudo elan-touch calibrate          # once per device - see "Why calibration" below
-sudo elan-touch enroll             # adaptive: stops by itself once you are recognised reliably
-sudo elan-touch check              # guided test: your finger must pass, every other finger must not
-
-sudo elan-touch pam on                                # sudo + system password dialogs only
-systemctl --user enable --now elan-touch-unlock       # touch-to-unlock, see below
+python3 check_reader.py
 ```
 
-`./uninstall.sh` restores the stock fprintd (`--purge` also deletes calibration and fingers). Nothing
-is replaced on disk: the service is a unit named `fprintd.service` in `/etc/systemd/system`, which
-takes precedence over the packaged one, and D-Bus activation follows it.
+This reads USB vendor and product IDs from sysfs. It does not open the device, capture a fingerprint, print serial numbers or change the system. A match identifies a candidate device. The portable calibration code currently accepts only firmware `0x0165`. Other ELAN products and multiple matching readers are outside this preview.
 
-### Touch-to-unlock
+## What this fork changes
 
-Lock screens without fingerprint support of their own (KDE Plasma before 5.25, for one) only start
-PAM after you press Enter. `elan-touch-unlock` is a small per-user service that runs a verification
-while the session is locked and asks logind to unlock it on a match, so a touch is enough.
+| Area | Behavior |
+| --- | --- |
+| Device access | The example udev rule creates a stable device alias without a laptop-specific USB port or bus number. |
+| Storage | Templates and calibration files use AES-256-GCM with a per-installation systemd credential and path-bound associated data. |
+| Authorization | The service requires explicit policy approval for verification, enrollment and deletion and discards stale operations. |
+| Calibration | An interactive helper checks 40 settled touches and requires a fresh state directory. It creates no user enrollment. |
+| Desktop integration | The upstream installer, automatic unlock helper, PAM scripts and raw data collection tools are excluded from this preview. |
 
-### Commands
+## Test without a reader
 
-```
-sudo elan-touch status                      sensor, calibration, enrolled fingers
-sudo elan-touch calibrate [-n 40] [--force]
-sudo elan-touch enroll [--finger right-index-finger] [--extend]
-sudo elan-touch check                       guided accept/reject test - run before `pam on`
-sudo elan-touch verify [-n 10]
-sudo elan-touch delete [--finger NAME]
-sudo elan-touch pam [on|off]                fingerprint for sudo / system password dialogs
+The offline suite runs as an ordinary user. It needs Python 3.11 or newer, NumPy, OpenCV, PyUSB, cryptography, dbus-python, PyGObject with GLib and `dbus-run-session`. The development system used Python 3.14 on CachyOS.
+
+```sh
+bash tests/run.sh
 ```
 
-During a prompt you do not need to lift your finger between attempts: if the first placement is
-not recognised, shift it slightly - each new placement is a fresh attempt (five per prompt), while a
-finger that has not moved is not counted again.
+The tests use synthetic arrays, temporary keys and a private D-Bus session. They do not start a system service, use USB or modify PAM. See the [integration checklist](docs/INTEGRATION.md) for packaging checks and remaining hardware tests.
 
-The standard tools work too: `fprintd-list`, `fprintd-verify`, `fprintd-enroll`, `fprintd-delete`.
-Thresholds live in `/etc/elan-touch.conf` ([example](elan-touch.conf.example)).
+## Evidence and limits
 
-## How it works
+A local predecessor ran on one CachyOS machine with firmware `0x0165`. The original trial included a small same-person comparison. The portable helper and generalized USB rule have only had offline checks so far. No population false-accept rate or resistance to spoofing has been established. The upstream [research notes](docs/FINDINGS.md) describe a separate machine and earlier software.
 
-An 80×80 frame at this sensor's resolution holds about **seven ridges** - a 3.5 mm patch of a
-fingertip. Three things follow, and each one was measured before it was believed:
+See [security and reporting](SECURITY.md) before sharing logs or testing with real fingerprints.
 
-1. **The ridge pattern carries almost no identity at this size.** Seven roughly parallel ridges are
-   a sinusoidal grating, and one finger's grating aligns with anyone else's: different fingers reach
-   a ridge-band correlation of 0.85 at their best alignment, the same as genuine pairs. Minutiae
-   (libfprint/bozorth3), SIFT, AKAZE, ORB and plain correlation all fail for this reason.
-2. **Identity lives in the fine detail** - ridge edges, width variation, pores - at periods of
-   2.4-4.6 px, with the ridge fundamental (~11 px) *and its second harmonic* filtered out. There,
-   unrelated fingers correlate at 0.04 and overlapping touches of the same finger at 0.2-0.6.
-3. **Half of that band is the sensor, not the finger.** A fixed pattern (pixel response, marks on
-   the coating) carries ~49 % of every touch's fine-detail energy. Left in, every finger matches
-   every other when simply overlaid; removed, the worst impostor drops from z = 16 to z = 4.6.
-   A per-pixel gain map (7 % spread, some pixels at half sensitivity) is corrected first.
+## Origin and license
 
-The pipeline: flat-field → average the frames where the finger has settled → propose poses by
-FFT correlation of the ridge band over rotations → decide on the fixed-pattern-free detail band with
-sub-pixel refinement → express the result in standard deviations of the impostor distribution.
-
-**Coverage is the real limit**, not the matcher: a 3.5 mm window lands on different skin each time
-(10 of 25 early touches overlapped none of the others). So enrollment is adaptive - it continues
-until 8 of your last 10 touches were recognised. Coverage only ever grows through enrollment
-(`enroll --extend`, up to 64 views) - never silently during verification, see the 0.1.0 flaw noted above.
-
-### Why calibration
-
-The gain map and fixed pattern are properties of *your* sensor, so they are measured, not shipped:
-`elan-touch calibrate` averages ~40 touches from several fingers and positions until the
-fingerprints cancel and only the sensor remains. It reports a self-check (unrelated touches should
-then correlate below ~0.10 when overlaid).
-
-## A libfprint bug found along the way
-
-This firmware needs **0.3-1.9 s** to finish a calibration cycle; libfprint's `elan` driver gives it
-**0.5 s** and then fails the whole operation with `Calibration failed!`. A one-line fix is in
-[patches/](patches/libfprint-elan-calibration-timeout.patch), write-up in
-[docs/libfprint-calibration-bug.md](docs/libfprint-calibration-bug.md).
-
-## Reproducing the measurements
-
-`tools/collect.py` records raw touches into a **local, root-only** dataset and `tools/evaluate.py`
-reports genuine / impostor separation on it. The dataset is raw biometric data: never commit it
-(`.gitignore` blocks `*.npz`), delete it when done.
-
-## Credits and licence
-
-The USB wire protocol comes from libfprint's `elan` driver by Igor Filatov and Sébastien Béchet,
-whose source comments predicted exactly this outcome for small square sensors.
-LGPL-2.1-or-later, the same terms as libfprint, to keep upstreaming possible.
+Based on [mmhanda/elan-touch at caf1996](https://github.com/mmhanda/elan-touch/tree/caf1996cb80bc84a5f360f26f39615a7ffbb74ac). The touch matcher is upstream work. The original project credits Igor Filatov and Sébastien Béchet for libfprint's ELAN USB protocol work. This fork is distributed under [LGPL-2.1-or-later](LICENSE), following upstream. Changes for this preview are dated 2026-12-17.

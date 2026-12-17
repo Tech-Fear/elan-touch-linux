@@ -1,3 +1,4 @@
+# Modified 2026-12-17 for the CachyOS preview, calibration guidance.
 """Capture a touch and decide identity. Views are only ever added by enrollment."""
 import threading
 import time
@@ -26,7 +27,7 @@ class Engine:
         self.raw = raw
         if not raw:
             if not self.cal.ready:
-                raise SensorError("this sensor has not been calibrated yet - run: sudo elan-touch calibrate")
+                raise SensorError("this sensor has not been calibrated yet - see docs/INTEGRATION.md")
             M.set_fixed_pattern(self.cal.fpn_ridge, self.cal.fpn_detail)
         self.lock = threading.Lock()
 

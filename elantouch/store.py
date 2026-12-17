@@ -1,6 +1,11 @@
+# Modified 2026-12-17 for the CachyOS preview, encrypted storage.
 """On-disk state: sensor calibration and per-user fingerprint templates (root-only)."""
 import os
 import time
+import io
+import tempfile
+from pathlib import Path
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import numpy as np
 
@@ -15,11 +20,37 @@ def _ensure(path):
     return path
 
 
+def _cipher():
+    key = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "elan-key").read_bytes()
+    if len(key) != 32:
+        raise ValueError("Invalid ELAN credential")
+    return AESGCM(key)
+
+
+def _context(path):
+    return b"elan-touch/v1/" + os.fsencode(os.path.relpath(path, ROOT))
+
+
 def _atomic_save(path, **arrays):
-    tmp = path + ".tmp.npz"
-    np.savez_compressed(tmp, **arrays)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **arrays)
+    nonce = os.urandom(12)
+    sealed = _cipher().encrypt(nonce, buf.getvalue(), _context(path))
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as tmp:
+        try:
+            tmp.write(nonce + sealed)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def _read(path):
+    blob = Path(path).read_bytes()
+    plain = _cipher().decrypt(blob[:12], blob[12:], _context(path))
+    with np.load(io.BytesIO(plain), allow_pickle=False) as data:
+        return dict(data)
 
 
 class Calibration:
@@ -35,7 +66,7 @@ class Calibration:
         for name in ("gain", "fpn_ridge", "fpn_detail", "background"):
             path = os.path.join(SENSOR, name + ".npy")
             if os.path.exists(path):
-                setattr(c, name, np.load(path).astype(np.float32))
+                setattr(c, name, _read(path)["data"].astype(np.float32))
         return c
 
     @property
@@ -45,14 +76,14 @@ class Calibration:
     def save_maps(self, gain, fpn_ridge, fpn_detail):
         _ensure(SENSOR)
         for name, arr in (("gain", gain), ("fpn_ridge", fpn_ridge), ("fpn_detail", fpn_detail)):
-            np.save(os.path.join(SENSOR, name + ".npy"), arr.astype(np.float32))
+            _atomic_save(os.path.join(SENSOR, name + ".npy"), data=arr.astype(np.float32))
             os.chmod(os.path.join(SENSOR, name + ".npy"), 0o600)
             setattr(self, name, arr.astype(np.float32))
 
     def save_background(self, bg):
         self.background = bg.astype(np.float32)
         _ensure(SENSOR)
-        np.save(os.path.join(SENSOR, "background.npy"), self.background)
+        _atomic_save(os.path.join(SENSOR, "background.npy"), data=self.background)
 
 
 class Template:
@@ -70,7 +101,7 @@ class Template:
     def load(cls, user, finger):
         t = cls(user, finger)
         if os.path.exists(t.path):
-            z = np.load(t.path)
+            z = _read(t.path)
             t.views = [v.astype(np.float32) for v in z["views"]]
             t.hits = list(z["hits"]) if "hits" in z else [0] * len(t.views)
             t.created = float(z["created"]) if "created" in z else time.time()

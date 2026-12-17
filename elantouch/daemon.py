@@ -1,3 +1,4 @@
+# Modified 2026-12-17 for the CachyOS preview, authorization and worker lifecycle.
 """
 A drop-in implementation of fprintd's D-Bus API (net.reactivated.Fprint) backed by the elan-touch
 engine, so pam_fprintd, fprintd-enroll/verify/list/delete and desktop settings work unchanged.
@@ -58,6 +59,7 @@ class Device(dbus.service.Object):
     def __init__(self, bus):
         super().__init__(bus, DEVICE_PATH)
         self.bus = bus
+        self.claim_token = None
         self.owner = self.user = None          # unique bus name / username holding the claim
         self.worker = None
         self.cancel = threading.Event()
@@ -77,6 +79,7 @@ class Device(dbus.service.Object):
         if name == self.owner and not new:      # the client vanished without releasing
             log.info("client %s disappeared, releasing", name)
             self._stop_worker()
+            self.claim_token = None
             self.owner = self.user = None
 
     def _caller(self, sender):
@@ -88,45 +91,49 @@ class Device(dbus.service.Object):
     # answer quickly, whatever polkit does.
     POLKIT_TIMEOUT = 2.0
 
-    def _polkit(self, sender, action, granted, denied):
-        """Ask polkit what fprintd asks, but never wait on it: polkit has no authority to
-        consult before a session is active, and an unanswered call used to hang the caller
-        (it froze the display manager's login, see docs/FINDINGS.md section 9). On timeout
-        or error, decide locally - root or the claiming user is allowed."""
+    def _polkit(self, sender, action, granted, denied, *, prompt=False):
+        """Require explicit authorization and reject late replies after a claim changes."""
+        interactive = prompt and action == "net.reactivated.fprint.device.enroll"
+        timeout = 20.0 if interactive else self.POLKIT_TIMEOUT
+        claim = self.claim_token
         settled = []
 
         def settle(allow):
             if settled:
                 return False                      # first answer wins; later ones are noise
             settled.append(allow)
-            (granted if allow else denied)()
+            (granted if allow and claim is self.claim_token else denied)()
             return False
 
-        def locally(_exc=None):
-            uid, name = self._caller(sender)
-            settle(uid == 0 or name == self.user)
+        def unavailable(_exc=None):
+            settle(False)
+
+        def decision(result):
+            valid = (isinstance(result, tuple) and len(result) == 3
+                     and isinstance(result[0], dbus.Boolean) and result[0]
+                     and isinstance(result[1], dbus.Boolean) and not result[1]
+                     and isinstance(result[2], dict))
+            settle(valid)
 
         def on_timeout():
             if not settled:
-                log.info("polkit did not answer in %.0f s - deciding locally", self.POLKIT_TIMEOUT)
-                locally()
+                log.info("polkit did not answer in %.0f s - denying request", timeout)
+                unavailable()
             return False
 
-        GLib.timeout_add(int(self.POLKIT_TIMEOUT * 1000), on_timeout)
+        GLib.timeout_add(int(timeout * 1000), on_timeout)
         try:
             authority = dbus.Interface(self.bus.get_object("org.freedesktop.PolicyKit1",
                                                            "/org/freedesktop/PolicyKit1/Authority"),
                                        "org.freedesktop.PolicyKit1.Authority")
             subject = ("system-bus-name", {"name": dbus.String(sender, variant_level=1)})
-            # flags=0: never let polkit start an interactive authentication. A greeter has no
-            # polkit agent to show a dialog, so asking for one waits for a prompt that can never
-            # appear - that, not the timeout, is what froze the login screen.
-            authority.CheckAuthorization(subject, action, {}, dbus.UInt32(0), "",
-                                         reply_handler=lambda r: settle(bool(r[0])),
-                                         error_handler=locally,
-                                         timeout=self.POLKIT_TIMEOUT)
+            # Only a deliberate EnrollStart may open a password dialog.
+            authority.CheckAuthorization(subject, action, {}, dbus.UInt32(int(interactive)), "",
+                                         reply_handler=decision,
+                                         error_handler=unavailable,
+                                         timeout=timeout)
         except dbus.DBusException:
-            locally()
+            unavailable()
 
     def _set(self, name, value):
         if self.props[name] != value:
@@ -146,39 +153,51 @@ class Device(dbus.service.Object):
             raise FprintError("AlreadyInUse", "Device is in use by another client")
 
     def _stop_worker(self):
+        self.claim_token = object()
         self.cancel.set()
         if self.worker is not None and self.worker.is_alive():
             self.worker.join(timeout=3.0)
-        self.worker = None
+        if self.worker is not None and not self.worker.is_alive():
+            self.worker = None
         self._set("finger-needed", False)
         self._set("finger-present", False)
 
     def _start(self, target, *args):
         self._stop_worker()
+        if self.worker is not None:
+            raise FprintError("AlreadyInUse", "Reader still stopping")
         self.cancel = threading.Event()
         args = tuple(self.cancel if a is None else a for a in args)
         self.worker = threading.Thread(target=self._guard, args=(target,) + args, daemon=True)
         self.worker.start()
 
+    def _queue(self, cancel, callback, *args):
+        def deliver():
+            if self.cancel is cancel and not cancel.is_set():
+                callback(*args)
+            return False
+        GLib.idle_add(deliver)
+
     def _guard(self, target, *args):
+        cancel = args[-1]
         kind = "verify" if target == self._verify else "enroll"
         signal = self.VerifyStatus if kind == "verify" else self.EnrollStatus
         try:
             target(*args)
         except SensorError as exc:
             log.error("%s: %s", kind, exc)
-            GLib.idle_add(signal, f"{kind}-disconnected", True)
+            self._queue(cancel, signal, f"{kind}-disconnected", True)
         except Exception:
             log.exception("%s failed", kind)
-            GLib.idle_add(signal, f"{kind}-unknown-error", True)
+            self._queue(cancel, signal, f"{kind}-unknown-error", True)
         finally:
-            GLib.idle_add(self._set, "finger-needed", False)
-            GLib.idle_add(self._set, "finger-present", False)
+            self._queue(cancel, self._set, "finger-needed", False)
+            self._queue(cancel, self._set, "finger-present", False)
 
     def _touch(self, eng, cancel):
-        GLib.idle_add(self._set, "finger-needed", True)
+        self._queue(cancel, self._set, "finger-needed", True)
         return eng.touch(timeout=3600, cancel=cancel,
-                         on_finger=lambda down: GLib.idle_add(self._set, "finger-present", down))
+                         on_finger=lambda down: self._queue(cancel, self._set, "finger-present", down))
 
     # ---- the two long-running operations (worker thread) ---------------------------------------
 
@@ -191,9 +210,9 @@ class Device(dbus.service.Object):
                 if status == Touch.CANCELLED:
                     return
                 if status != Touch.OK:
-                    GLib.idle_add(self.VerifyStatus, "verify-retry-scan", False)
+                    self._queue(cancel, self.VerifyStatus, "verify-retry-scan", False)
                     eng.wait_lift(cancel)
-                    GLib.idle_add(self._set, "finger-present", False)
+                    self._queue(cancel, self._set, "finger-present", False)
                     last = None
                     continue
                 # No need to lift between attempts: a resting finger that shifts a little is a new
@@ -203,18 +222,18 @@ class Device(dbus.service.Object):
                     continue
                 last = lin
                 result, tpl = max(((eng.score(t, lin), t) for t in templates), key=lambda x: x[0][0])
-                log.info("verify %s: z=%.1f overlap=%.0f%% (%s, %d views)", user, result[0],
-                         100 * result[2], tpl.finger, len(tpl.views))
+                if cancel.is_set():
+                    return
                 if result[0] >= ACCEPT_Z:
                     self.failed_prompts = self.lockouts = 0
-                    GLib.idle_add(self.VerifyStatus, "verify-match", True)
+                    self._queue(cancel, self.VerifyStatus, "verify-match", True)
                     return
                 misses += 1
                 if misses >= TOUCHES_PER_VERIFY:
                     self._prompt_failed()
-                    GLib.idle_add(self.VerifyStatus, "verify-no-match", True)
+                    self._queue(cancel, self.VerifyStatus, "verify-no-match", True)
                     return
-                GLib.idle_add(self.VerifyStatus, "verify-retry-scan", False)
+                self._queue(cancel, self.VerifyStatus, "verify-retry-scan", False)
 
     def _prompt_failed(self):
         """A matcher with a small but non-zero false-accept rate loses to unlimited retries, so
@@ -236,7 +255,7 @@ class Device(dbus.service.Object):
                 if status == Touch.CANCELLED:
                     return
                 if status != Touch.OK:
-                    GLib.idle_add(self.EnrollStatus, "enroll-retry-scan", False)
+                    self._queue(cancel, self.EnrollStatus, "enroll-retry-scan", False)
                     eng.wait_lift(cancel)
                     continue
                 z, _, overlap, _, _ = eng.score(tpl, lin)
@@ -245,20 +264,30 @@ class Device(dbus.service.Object):
                     tpl._cache = None
                 stage += 1
                 if stage < ENROLL_STAGES:
-                    GLib.idle_add(self.EnrollStatus, "enroll-stage-passed", False)
+                    self._queue(cancel, self.EnrollStatus, "enroll-stage-passed", False)
                     eng.wait_lift(cancel)
-                    GLib.idle_add(self._set, "finger-present", False)
-        if stage >= ENROLL_STAGES:
+                    self._queue(cancel, self._set, "finger-present", False)
+        if stage >= ENROLL_STAGES and not cancel.is_set():
+            self._queue(cancel, self._commit_enrollment, tpl)
+
+    def _commit_enrollment(self, tpl):
+        try:
             tpl.save()
+            user, finger = tpl.user, tpl.finger
             self.templates[(user, finger)] = tpl
-            log.info("enrolled %s for %s with %d views", finger, user, len(tpl.views))
-            GLib.idle_add(self.EnrollStatus, "enroll-completed", True)
+        except Exception:
+            self.EnrollStatus("enroll-failed", True)
+            return
+        self.EnrollStatus("enroll-completed", True)
 
     # ---- D-Bus API ---------------------------------------------------------------------------
 
-    @dbus.service.method(DEVICE_IFACE, in_signature="s", out_signature="as")
-    def ListEnrolledFingers(self, username):
-        user = username or self.user
+    @dbus.service.method(DEVICE_IFACE, in_signature="s", out_signature="as", sender_keyword="sender")
+    def ListEnrolledFingers(self, username, sender=None):
+        uid, caller = self._caller(sender)
+        user = username or caller
+        if (uid != 0 and user != caller) or "/" in user or user in (".", ".."):
+            raise FprintError("PermissionDenied", "Not authorized to list fingers")
         names = store.fingers(user) if user else []
         if not names:
             raise FprintError("NoEnrolledPrints", "Failed to discover prints")
@@ -268,21 +297,23 @@ class Device(dbus.service.Object):
     def Claim(self, username, sender=None):
         uid, caller = self._caller(sender)
         user = username or caller
-        if self.owner is not None and self.owner != sender:
+        if self.owner is not None:
             raise FprintError("AlreadyInUse", "Device was already claimed")
-        if uid != 0 and user != caller:
+        if (uid != 0 and user != caller) or "/" in user or user in (".", ".."):
             raise FprintError("PermissionDenied", "Not authorized to act for another user")
         try:
             pwd.getpwnam(user)
         except KeyError:
             raise FprintError("PermissionDenied", f"unknown user {user}")
+        self.claim_token = object()
         self.owner, self.user = sender, user
-        self._templates(user)                  # warm the cache while the client talks to the user
+
 
     @dbus.service.method(DEVICE_IFACE, sender_keyword="sender")
     def Release(self, sender=None):
         self._require_claim(sender)
         self._stop_worker()
+        self.claim_token = None
         self.owner = self.user = None
 
     @dbus.service.method(DEVICE_IFACE, in_signature="s", sender_keyword="sender",
@@ -302,7 +333,10 @@ class Device(dbus.service.Object):
         user = self.user
 
         def go():
-            self._start(self._verify, user, None)
+            try:
+                self._start(self._verify, user, None)
+            except FprintError as exc:
+                return error(exc)
             reply()
             self.VerifyFingerSelected("any")
         self._polkit(sender, "net.reactivated.fprint.device.verify", go,
@@ -325,18 +359,25 @@ class Device(dbus.service.Object):
         user = self.user
 
         def go():
-            self._start(self._enroll, user, finger_name, None)
+            try:
+                self._start(self._enroll, user, finger_name, None)
+            except FprintError as exc:
+                return error(exc)
             reply()
         self._polkit(sender, "net.reactivated.fprint.device.enroll", go,
-                     lambda: error(FprintError("PermissionDenied", "Not authorized")))
+                     lambda: error(FprintError("PermissionDenied", "Not authorized")), prompt=True)
 
     @dbus.service.method(DEVICE_IFACE, sender_keyword="sender")
     def EnrollStop(self, sender=None):
         self._require_claim(sender)
+        self.claim_token = object()  # invalidate pending approvals
         self._stop_worker()
 
     def _delete(self, user, finger, sender, reply, error):
         def go():
+            if self.owner is not None and self.owner != sender:
+                return error(FprintError("AlreadyInUse", "Reader in use"))
+            self._stop_worker()
             store.delete(user, finger)
             for key in [k for k in self.templates if k[0] == user and finger in (None, k[1])]:
                 del self.templates[key]
@@ -349,7 +390,7 @@ class Device(dbus.service.Object):
     def DeleteEnrolledFingers(self, username, sender=None, reply=None, error=None):
         uid, caller = self._caller(sender)
         user = username or caller
-        if uid != 0 and user != caller:
+        if (uid != 0 and user != caller) or "/" in user or user in (".", ".."):
             return error(FprintError("PermissionDenied", "Not authorized to act for another user"))
         self._delete(user, None, sender, reply, error)
 
@@ -403,6 +444,7 @@ class Device(dbus.service.Object):
 
 
 def main():
+    store._cipher()  # require provisioned key before acquiring the bus name
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
