@@ -1,60 +1,88 @@
-# ELAN Touch for CachyOS
+# ELAN Touch for Linux
 
-**Linux source preview · 61 ELAN USB IDs recognized · touch matching limited to 04f3:0c4f**
+**Experimental fingerprint service for the ELAN `04f3:0c4f` USB reader · Developed on CachyOS**
 
-If enrollment succeeds but the same finger keeps returning `verify-no-match`, first check your USB ID. This project uses the touch matcher from [mmhanda/elan-touch](https://github.com/mmhanda/elan-touch) through an alternative implementation of the fprintd D-Bus service. It leaves the kernel and libfprint source unchanged.
+Some laptops with this 80 × 80 sensor let you enroll a finger, then return `verify-no-match` when you use the same finger. Others stop earlier with `Calibration failed!`. This repository contains two independent pieces of work for those two symptoms.
 
-**Keep password access available.** This fork has no automatic installer or PAM changes. It is intended for review by developers and distribution maintainers. Do not replace a working authentication service with this preview.
+| What you see | What to look at | What changes |
+| --- | --- | --- |
+| Enrollment succeeds, but verification repeatedly fails | [Touch service](#how-the-touch-service-works) | Uses a press-and-hold matcher for small, partial prints through a replacement fprintd-compatible service. |
+| The native ELAN driver times out waiting for calibration | [libfprint patch](native/README.md) | Allows this USB model more time to finish calibration. The stock swipe matcher and its acceptance threshold stay the same. |
+| You want to know whether your laptop is a candidate | [Reader check](#check-your-reader) | Reads the USB IDs locally. No fingerprint or administrator access is needed. |
 
-## Check your hardware
+> [!WARNING]
+> This is a source preview for developers and testers. Keep a working password login and recovery session available. The portable service still needs independent hardware and security review. There is no automatic installer, PAM modification or template migration.
 
-From the repository root, run as your regular user on Linux.
+## Check your reader
+
+From the repository root on Linux, run the following as your regular user. The checker uses only the Python standard library.
 
 ```sh
 python3 check_reader.py
-python3 check_reader.py --json
 ```
 
-The checker reads USB IDs from sysfs without opening the sensor or printing serial numbers. Its inventory follows the [libfprint v1.94.100 ELAN driver table](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/v1.94.100/libfprint/drivers/elan.h). It works independently of the desktop and distribution.
+For a compatible USB ID, the output looks like this.
 
-| Result | Meaning |
+```text
+04f3:0c4f touch candidate. Allowed firmware 0x0161, 0x0165
+Actual firmware, geometry and matching remain untested.
+```
+
+Use `python3 check_reader.py --json` for machine-readable results. The checker reads vendor and product IDs from sysfs. It never opens a USB device or reads serial numbers. A zero exit code means it found exactly one touch candidate.
+
+### Hardware coverage
+
+The inventory recognizes **61 USB IDs** from the [libfprint v1.94.100 ELAN table](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/v1.94.100/libfprint/drivers/elan.h). **Only one USB ID is eligible for this touch matcher.**
+
+| USB ID | Firmware | Evidence |
+| --- | --- | --- |
+| `04f3:0c4f` | `0x0165` | A local predecessor ran on one CachyOS laptop. The portable version has mock coverage. |
+| `04f3:0c4f` | `0x0161` | [Upstream hardware report](docs/FINDINGS.md) and local mock coverage. |
+| Other IDs listed as `libfprint-elan-only` | Any | Detected for information. Use the distribution driver. |
+
+The service checks for a single candidate, an allowed firmware revision and 80 × 80 geometry before activation. Unknown firmware, a different sensor size or multiple candidates stop the operation. SPI and match-on-chip devices are outside this project. See [adding a reader](docs/PROFILES.md) for the evidence a new profile needs.
+
+## How the touch service works
+
+The standard [fprint stack](https://fprint.freedesktop.org/) uses `libfprint` to talk to the reader and `fprintd` to serve desktop clients over D-Bus. The native ELAN driver assembles swipe frames into a larger image. A small square sensor may capture too few distinct features for that approach.
+
+This fork builds on [mmhanda/elan-touch](https://github.com/mmhanda/elan-touch). Its service talks directly to USB and exposes the `net.reactivated.Fprint` D-Bus interface. It uses the upstream partial-print matcher to compare several enrolled views with a stationary touch. The service and stock fprintd compete for the same bus name and reader, so they must be tested separately. The service does not require the native patch.
+
+### What changed from upstream
+
+| Area | Changes in this fork |
 | --- | --- |
-| `touch-candidate` | One 04f3:0c4f reader can be evaluated with the experimental touch service. Activation requires 80 × 80 and firmware 0x0161 or 0x0165. |
-| `libfprint-elan-only` | This ID belongs to the native ELAN driver. The experimental service leaves it alone. |
-| No candidate or multiple candidates | The touch service refuses selection. Other ELAN families such as SPI and match-on-chip are outside this inventory. |
+| Reader selection | One [profile table](elantouch/profiles.py) governs device eligibility and firmware checks. The example udev rule provides a stable device alias across USB renumbering. |
+| Authorization | The [daemon](elantouch/daemon.py) requires explicit PolicyKit approval for verification, enrollment and deletion. It checks the caller's account and discards stale operations after cancellation or disconnect. |
+| Storage | [Templates and calibration data](elantouch/store.py) use AES-256-GCM with a per-installation systemd credential. Each encrypted file is bound to its relative storage path. |
+| First use | [Calibration](elantouch/first_run.py) collects 40 settled touches in a fresh state directory. It checks correction maps before saving and leaves fingerprint enrollment to a separate step. |
+| Service packaging | The [example unit](packaging/fprintd.service) restricts device access and loads an encrypted credential. The upstream installer, PAM scripts, automatic unlock helper and raw capture tools are excluded. |
+| Testing | Offline checks cover USB selection, authorization decisions, cancellation, encrypted storage, calibration and a private D-Bus session. |
 
-The checker exits with zero for a single candidate. It cannot establish the actual firmware version or recognition quality. The 0x0161 profile is based on [upstream's hardware report](docs/FINDINGS.md). The local trial used 0x0165. Both profiles have mock coverage. The portable version still needs hardware testing.
+The matching algorithm is upstream work. This fork retains its default matching threshold. Service integration, credential provisioning and recovery requirements are documented in the [maintainer checklist](docs/INTEGRATION.md).
 
-## Native driver patch
+## Native libfprint patch
 
-The [separate libfprint patch and regression test](native/README.md) address calibration timeouts for 04f3:0c4f. That change leaves stock swipe matching in place. For the same-finger rejection problem after successful enrollment, the experimental service in this repository provides the different touch matcher. The service talks to USB directly and does not require this patch.
+[Download the patch](native/0001-elan-calibration-0c4f.patch) or follow the [build and replay instructions](native/README.md). The change is confined to `libfprint/drivers/elan.h`. It raises the calibration retry budget for `04f3:0c4f` from 10 to 100 at the existing 50 ms polling interval. Other models retain their existing limits.
 
-## What this fork changes
+In a simulated replay, 40 busy replies followed by ready caused the original driver to time out. The patched driver completed the capture. A sequence of 105 busy replies still timed out. The fixture uses another ELAN model's image data, so these results measure the polling behavior only. Native touch matching remains separate work.
 
-| Area | Behavior |
-| --- | --- |
-| Device access | The example udev rule creates a stable device alias without a laptop-specific USB port or bus number. |
-| Storage | Templates and calibration files use AES-256-GCM with a per-installation systemd credential and path-bound associated data. |
-| Authorization | The service requires explicit policy approval for verification, enrollment and deletion and discards stale operations. |
-| Calibration | An interactive helper checks 40 settled touches and requires a fresh state directory. It creates no user enrollment. |
-| Desktop integration | The upstream installer, automatic unlock helper, PAM scripts and raw data collection tools are excluded from this preview. |
+## Run the offline tests
 
-## Test without a reader
-
-The offline suite runs as an ordinary user. It needs Python 3.11 or newer, NumPy, OpenCV, PyUSB, cryptography, dbus-python, PyGObject with GLib and `dbus-run-session`. The development system used Python 3.14 on CachyOS.
+Use Python 3.11 or newer with NumPy, OpenCV, PyUSB, cryptography, dbus-python, PyGObject with GLib and `dbus-run-session`. The local development environment used Python 3.14 on CachyOS.
 
 ```sh
 bash tests/run.sh
 ```
 
-The tests use synthetic arrays, temporary keys and a private D-Bus session. They do not start a system service, use USB or modify PAM. See the [integration checklist](docs/INTEGRATION.md) for packaging checks and remaining hardware tests.
+Run without sudo. The suite uses synthetic arrays, temporary credentials and a private D-Bus session. It requires no reader, modifies no PAM files and starts no system service. The native driver has a [separate regression test](native/test_calibration.py).
 
-## Evidence and limits
+## Security and contributions
 
-A local predecessor ran on one CachyOS machine with firmware `0x0165`. The original trial included a small same-person comparison. The portable helper and generalized USB rule have only had offline checks so far. No population false-accept rate or resistance to spoofing has been established. The upstream [research notes](docs/FINDINGS.md) describe a separate machine and earlier software.
+False-accept rates and spoof resistance have not been established. The cooldown resets when the process restarts. Losing the credential can make saved data unreadable. Keep a separate password recovery path.
 
-See [security and reporting](SECURITY.md) before sharing logs or testing with real fingerprints.
+For compatibility reports, include the USB ID, distribution, package versions, known firmware revision and the stage that failed. **Never attach fingerprints, calibration files, credentials, serial numbers or unredacted logs.** Follow [SECURITY.md](SECURITY.md) for private reporting.
 
-## Origin and license
+## Credits and license
 
-Based on [mmhanda/elan-touch at caf1996](https://github.com/mmhanda/elan-touch/tree/caf1996cb80bc84a5f360f26f39615a7ffbb74ac). The touch matcher is upstream work. The original project credits Igor Filatov and Sébastien Béchet for libfprint's ELAN USB protocol work. This fork is distributed under [LGPL-2.1-or-later](LICENSE), following upstream. Changes for this preview are dated 2026-12-17.
+Based on [mmhanda/elan-touch at caf1996](https://github.com/mmhanda/elan-touch/tree/caf1996cb80bc84a5f360f26f39615a7ffbb74ac). The upstream project credits Igor Filatov and Sébastien Béchet for libfprint's ELAN USB protocol work. This fork follows the upstream [LGPL-2.1-or-later license](LICENSE). The native patch is a proposal for review by the libfprint maintainers.
