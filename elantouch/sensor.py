@@ -1,3 +1,4 @@
+# Modified 2026-12-17 for profile-based device selection and cleanup.
 """Direct USB access to the ELAN sensor. Wire protocol as documented by libfprint's `elan` driver."""
 import time
 
@@ -5,7 +6,8 @@ import numpy as np
 import usb.core
 import usb.util
 
-VID, PIDS = 0x04F3, (0x0C4F,)
+from .profiles import TOUCH
+
 EP_CMD_OUT, EP_CMD_IN, EP_IMG_IN = 0x01, 0x83, 0x82
 
 CMD_SENSOR_DIM = b"\x00\x0c"
@@ -31,51 +33,65 @@ class Sensor:
         self.firmware = 0
 
     def open(self):
-        for pid in PIDS:
-            self.dev = usb.core.find(idVendor=VID, idProduct=pid)
-            if self.dev is not None:
-                break
-        if self.dev is None:
-            raise SensorError("no supported ELAN fingerprint sensor found")
+        candidates = [(profile, dev) for profile in TOUCH
+                      for dev in usb.core.find(find_all=True, idVendor=profile.vid,
+                                               idProduct=profile.pid)]
+        if len(candidates) != 1:
+            raise SensorError("Expected exactly one supported ELAN touch reader")
+        self.profile, self.dev = candidates[0]
+        self._claimed = self._activated = False
         try:
-            if self.dev.is_kernel_driver_active(0):
-                self.dev.detach_kernel_driver(0)
-        except (NotImplementedError, usb.core.USBError):
-            pass
-        try:
+            try:
+                if self.dev.is_kernel_driver_active(0):
+                    raise SensorError("A kernel driver already owns the sensor")
+            except NotImplementedError:
+                pass
             self.dev.set_configuration()
             usb.util.claim_interface(self.dev, 0)
+            self._claimed = True
+            self._drain()
+            fw = self._cmd(CMD_FW_VER, 2)
+            dim = self._cmd(CMD_SENSOR_DIM, 4)
+            if len(fw) != 2 or len(dim) != 4:
+                raise SensorError("Invalid ELAN identification reply")
+            self.firmware = int.from_bytes(fw, "big")
+            self.width, self.height = dim[0] + 1, dim[2] + 1
+            if not self.profile.accepts(self.firmware, (self.width, self.height)):
+                raise SensorError(f"Unverified {self.profile.usb_id} firmware "
+                                  f"0x{self.firmware:04x} or size {self.width}x{self.height}")
+            self._activated = True
+            self._cmd(CMD_ACTIVATE, 2)
+            self._cmd(CMD_LED_ON, 0)
         except usb.core.USBError as exc:
-            raise SensorError(f"cannot claim the sensor (is another fingerprint service using it?): {exc}")
-        self._drain()
-        fw = self._cmd(CMD_FW_VER, 2)
-        dim = self._cmd(CMD_SENSOR_DIM, 4)
-        self.firmware = (fw[0] << 8) | fw[1]
-        self.width, self.height = dim[0] + 1, dim[2] + 1
-        if (self.width, self.height) != (80, 80):
-            raise SensorError(f"unsupported sensor geometry {self.width}x{self.height} (this project handles 80x80)")
-        self._cmd(CMD_ACTIVATE, 2)
-        self._cmd(CMD_LED_ON, 0)
+            self.close()
+            raise SensorError(f"Cannot open the ELAN reader: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         if self.dev is None:
             return
         try:
-            self._cmd(CMD_STOP, 0)
+            if self._activated:
+                self._cmd(CMD_STOP, 0)
         except usb.core.USBError:
             pass
         try:
-            usb.util.release_interface(self.dev, 0)
+            if self._claimed:
+                usb.util.release_interface(self.dev, 0)
         except usb.core.USBError:
             pass
-        usb.util.dispose_resources(self.dev)
-        self.dev = None
+        finally:
+            usb.util.dispose_resources(self.dev)
+            self.dev = None
 
     def _drain(self):
         for ep, n in ((EP_CMD_IN, 64), (EP_IMG_IN, 12800)):
             try:
-                while True:
+                for _ in range(32):
                     self.dev.read(ep, n, timeout=5)
+                raise SensorError("Sensor did not become idle")
             except usb.core.USBError:
                 pass
 

@@ -22,8 +22,6 @@ class CalibrationEngine(Engine):
 
 
 def collect(engine):
-    if engine.sensor.firmware != 0x0165:
-        raise SensorError("This calibration preview has only been prepared for firmware 0x0165")
     views = []
     for _ in range(80):
         print(f"{len(views)+1}/40  Lift your finger, then vary finger and placement.", flush=True)

@@ -1,6 +1,6 @@
 # ELAN Touch for CachyOS
 
-**Experimental source preview · USB 04f3:0c4f · 80 × 80 sensor**
+**Linux source preview · 61 ELAN USB IDs recognized · touch matching limited to 04f3:0c4f**
 
 If enrollment succeeds but the same finger keeps returning `verify-no-match`, first check your USB ID. This project uses the touch matcher from [mmhanda/elan-touch](https://github.com/mmhanda/elan-touch) through an alternative implementation of the fprintd D-Bus service. It leaves the kernel and libfprint source unchanged.
 
@@ -12,9 +12,22 @@ From the repository root, run as your regular user on Linux.
 
 ```sh
 python3 check_reader.py
+python3 check_reader.py --json
 ```
 
-This reads USB vendor and product IDs from sysfs. It does not open the device, capture a fingerprint, print serial numbers or change the system. A match identifies a candidate device. The portable calibration code currently accepts only firmware `0x0165`. Other ELAN products and multiple matching readers are outside this preview.
+The checker reads USB IDs from sysfs without opening the sensor or printing serial numbers. Its inventory follows the [libfprint v1.94.100 ELAN driver table](https://gitlab.freedesktop.org/libfprint/libfprint/-/blob/v1.94.100/libfprint/drivers/elan.h). It works independently of the desktop and distribution.
+
+| Result | Meaning |
+| --- | --- |
+| `touch-candidate` | One 04f3:0c4f reader can be evaluated with the experimental touch service. Activation requires 80 × 80 and firmware 0x0161 or 0x0165. |
+| `libfprint-elan-only` | This ID belongs to the native ELAN driver. The experimental service leaves it alone. |
+| No candidate or multiple candidates | The touch service refuses selection. Other ELAN families such as SPI and match-on-chip are outside this inventory. |
+
+The checker exits with zero for a single candidate. It cannot establish the actual firmware version or recognition quality. The 0x0161 profile is based on [upstream's hardware report](docs/FINDINGS.md). The local trial used 0x0165. Both profiles have mock coverage. The portable version still needs hardware testing.
+
+## Native driver patch
+
+The [separate libfprint patch and regression test](native/README.md) address calibration timeouts for 04f3:0c4f. That change leaves stock swipe matching in place. For the same-finger rejection problem after successful enrollment, the experimental service in this repository provides the different touch matcher. The service talks to USB directly and does not require this patch.
 
 ## What this fork changes
 
